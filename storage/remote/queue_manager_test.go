@@ -35,6 +35,7 @@ import (
 	"unique"
 
 	"github.com/gogo/protobuf/proto"
+	"github.com/golang/snappy"
 	remoteapi "github.com/prometheus/client_golang/exp/api/remote"
 	"github.com/prometheus/client_golang/prometheus"
 	client_testutil "github.com/prometheus/client_golang/prometheus/testutil"
@@ -5022,5 +5023,196 @@ func TestQueueManager_RemoteWriteModes(t *testing.T) {
 			}
 			require.True(t, foundLiveHistWithExemplar)
 		})
+	}
+}
+
+// scriptedWriteClient answers each attempt with the next scripted error (nil
+// means accept) and records the series of each request. It decodes bodies
+// with a strict snappy decoder, as receivers such as Mimir do, so a 0-byte
+// body is rejected as corrupt input. For remote write 2.0 it reports what it
+// accepted in the response stats.
+type scriptedWriteClient struct {
+	protoMsg remoteapi.WriteMessageType
+	errs     []error
+
+	mtx sync.Mutex
+	// requests holds, per request, the number of samples of each series.
+	requests [][]int
+}
+
+func (c *scriptedWriteClient) Store(_ context.Context, req []byte, _ int) (WriteResponseStats, error) {
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+	reqBuf, err := snappy.Decode(nil, req)
+	if err != nil {
+		c.requests = append(c.requests, nil)
+		return WriteResponseStats{}, fmt.Errorf("server returned HTTP status 400 Bad Request: %w", err)
+	}
+	var series []int
+	switch c.protoMsg {
+	case remoteapi.WriteV1MessageType:
+		var r prompb.WriteRequest
+		if err := proto.Unmarshal(reqBuf, &r); err != nil {
+			return WriteResponseStats{}, err
+		}
+		for _, ts := range r.Timeseries {
+			series = append(series, len(ts.Samples))
+		}
+	case remoteapi.WriteV2MessageType:
+		var r writev2.Request
+		if err := proto.Unmarshal(reqBuf, &r); err != nil {
+			return WriteResponseStats{}, err
+		}
+		for _, ts := range r.Timeseries {
+			series = append(series, len(ts.Samples))
+		}
+	}
+	attempt := len(c.requests)
+	c.requests = append(c.requests, series)
+	if attempt < len(c.errs) && c.errs[attempt] != nil {
+		return WriteResponseStats{}, c.errs[attempt]
+	}
+	if c.protoMsg == remoteapi.WriteV1MessageType {
+		return WriteResponseStats{}, nil
+	}
+	rs := WriteResponseStats{Confirmed: true}
+	for _, n := range series {
+		rs.Samples += n
+	}
+	return rs, nil
+}
+
+func (*scriptedWriteClient) Name() string     { return "scripted" }
+func (*scriptedWriteClient) Endpoint() string { return "http://scripted" }
+
+func (c *scriptedWriteClient) received() [][]int {
+	c.mtx.Lock()
+	defer c.mtx.Unlock()
+	return slices.Clone(c.requests)
+}
+
+// TestSendSamplesWithBackoffSampleAgeLimitAccounting checks what is sent and
+// counted when sample_age_limit expires data of a batch during retry backoff:
+// expired data is counted only as dropped (never as failed or retried), later
+// retries carry only what is left, and nothing is sent once nothing is left.
+func TestSendSamplesWithBackoffSampleAgeLimitAccounting(t *testing.T) {
+	t.Parallel()
+	retryable := RecoverableError{errors.New("pretend 503"), 0}
+	rejected := errors.New("pretend 400")
+
+	// With a 1s age limit and a constant 400ms backoff, retries happen about
+	// 400ms, 800ms and 1200ms after the first attempt. A sample appended at
+	// age 700ms expires at the first retry, at 400ms at the second, and at 0
+	// at the third.
+	for _, tc := range []struct {
+		name string
+		ages []time.Duration // Age of each series' single sample at append.
+		errs []error         // Receiver answer per attempt; nil accepts.
+
+		wantRequests [][]int // Samples per series, per request.
+		wantDropped  float64
+		wantFailed   float64
+		wantAttempts float64 // Counted in samples_total once per attempt.
+		wantRetried  float64
+	}{
+		{
+			name:         "nothing expires",
+			ages:         []time.Duration{0},
+			errs:         []error{retryable, nil},
+			wantRequests: [][]int{{1}, {1}},
+			wantAttempts: 2,
+			wantRetried:  1,
+		},
+		{
+			name:         "every item expires",
+			ages:         []time.Duration{700 * time.Millisecond},
+			errs:         []error{retryable},
+			wantRequests: [][]int{{1}},
+			wantDropped:  1,
+			wantAttempts: 1,
+		},
+		{
+			name:         "some items expire",
+			ages:         []time.Duration{700 * time.Millisecond, 0},
+			errs:         []error{retryable, nil},
+			wantRequests: [][]int{{1, 1}, {1}},
+			wantDropped:  1,
+			wantAttempts: 3,
+			wantRetried:  1,
+		},
+		{
+			name:         "items expire over several retries",
+			ages:         []time.Duration{700 * time.Millisecond, 400 * time.Millisecond, 0},
+			errs:         []error{retryable, retryable, nil},
+			wantRequests: [][]int{{1, 1, 1}, {1, 1}, {1}},
+			wantDropped:  2,
+			wantAttempts: 6,
+			wantRetried:  3,
+		},
+		{
+			name:         "every item expires over several retries",
+			ages:         []time.Duration{700 * time.Millisecond, 400 * time.Millisecond},
+			errs:         []error{retryable, retryable},
+			wantRequests: [][]int{{1, 1}, {1}},
+			wantDropped:  2,
+			wantAttempts: 3,
+			wantRetried:  1,
+		},
+		{
+			name:         "rejected after some items expire",
+			ages:         []time.Duration{700 * time.Millisecond, 0},
+			errs:         []error{retryable, rejected},
+			wantRequests: [][]int{{1, 1}, {1}},
+			wantDropped:  1,
+			wantFailed:   1,
+			wantAttempts: 3,
+			wantRetried:  1,
+		},
+	} {
+		for _, protoMsg := range []remoteapi.WriteMessageType{remoteapi.WriteV1MessageType, remoteapi.WriteV2MessageType} {
+			t.Run(fmt.Sprintf("%s/%s", tc.name, protoMsg), func(t *testing.T) {
+				t.Parallel()
+				synctest.Test(t, func(t *testing.T) {
+					cfg := config.DefaultQueueConfig
+					cfg.MaxShards = 1
+					cfg.MaxSamplesPerSend = len(tc.ages)
+					cfg.BatchSendDeadline = model.Duration(10 * time.Millisecond)
+					cfg.SampleAgeLimit = model.Duration(time.Second)
+					cfg.MinBackoff = model.Duration(400 * time.Millisecond)
+					cfg.MaxBackoff = model.Duration(400 * time.Millisecond)
+
+					c := &scriptedWriteClient{protoMsg: protoMsg, errs: tc.errs}
+					m := newTestQueueManager(t, cfg, config.DefaultMetadataConfig, defaultFlushDeadline, c, protoMsg)
+
+					now := time.Now()
+					recs := testwal.GenerateRecords(recCase{
+						NoST:             protoMsg == remoteapi.WriteV1MessageType,
+						Series:           len(tc.ages),
+						SamplesPerSeries: 1,
+						TsFn: func(ref, _ int) int64 {
+							return timestamp.FromTime(now.Add(-tc.ages[ref]))
+						},
+					})
+					m.StoreSeries(recs.Series, 0)
+					m.StoreMetadata(recs.Metadata)
+					m.Start()
+					defer m.Stop()
+
+					require.True(t, m.Append(recs.Samples))
+					time.Sleep(3 * time.Second)
+					synctest.Wait()
+
+					require.Equal(t, tc.wantRequests, c.received())
+					require.Equal(t, tc.wantDropped, client_testutil.ToFloat64(m.metrics.droppedSamplesTotal.WithLabelValues(reasonTooOld)), "dropped too old")
+					require.Equal(t, tc.wantFailed, client_testutil.ToFloat64(m.metrics.failedSamplesTotal), "failed")
+					require.Equal(t, tc.wantAttempts, client_testutil.ToFloat64(m.metrics.samplesTotal), "samples_total")
+					require.Equal(t, tc.wantRetried, client_testutil.ToFloat64(m.metrics.retriedSamplesTotal), "retried")
+					require.Equal(t, 0.0, client_testutil.ToFloat64(m.metrics.pendingSamples), "pending")
+					if protoMsg == remoteapi.WriteV2MessageType {
+						require.Equal(t, tc.wantAttempts, client_testutil.ToFloat64(m.metrics.samplesMetadataTotal.WithLabelValues(metadataFieldType)), "samples with metadata type")
+					}
+				})
+			})
+		}
 	}
 }
